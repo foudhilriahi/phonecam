@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PhoneCam — H.264 PC</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root { --green: #4ade80; --bg: #0a0a0a; --surface: #141414; --text: #fff; }
+    body { background: var(--bg); color: var(--text); font-family: sans-serif; min-height: 100vh; display: flex; align-items: center; justify-content: center; }
+    #screen-connect { display: flex; flex-direction: column; align-items: center; gap: 20px; width: 420px; padding: 40px 32px; background: var(--surface); border: 1px solid #222; border-radius: 24px; }
+    .status-row { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: #1e1e1e; border-radius: 10px; font-size: 0.85rem; width: 100%; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #444; }
+    .dot.yellow { background: var(--yellow); animation: blink 1s infinite; }
+    #screen-video { display: none; flex-direction: column; align-items: center; width: 100%; max-width: 1100px; padding: 16px; gap: 12px; }
+    .video-wrap { width: 100%; border-radius: 12px; overflow: hidden; background: #000; position: relative; }
+    #remote-video { width: 100%; max-height: 85vh; display: block; object-fit: contain; background: #000; }
+    #debug-console { width: 100%; background: #000; border: 1px solid #333; border-radius: 8px; padding: 8px; font-family: monospace; font-size: 0.7rem; color: #0f0; height: 80px; overflow-y: auto; margin-top: 10px; }
+  </style>
+</head>
+<body>
+
+  <div id="screen-connect">
+    <h1>💻 PhoneCam v2.1</h1>
+    <div id="qr-wrap" style="display: flex; justify-content: center; margin: 10px 0;"></div>
+    <div id="url-display" style="font-family: monospace; font-size: 0.8rem; color: var(--green); text-align: center;">Loading...</div>
+    <div class="status-row">
+      <div id="dot" class="dot"></div>
+      <div id="status-text">Connecting…</div>
+    </div>
+    <div id="debug-console"></div>
+  </div>
+
+  <div id="screen-video">
+    <div class="video-wrap">
+      <video id="remote-video" autoplay playsinline muted></video>
+    </div>
+    <div id="res-label" style="font-family: monospace; font-size: 0.8rem; color: var(--green);">Checking Resolution...</div>
+    <button onclick="location.reload()" style="background:transparent; border:1px solid #333; color:#666; cursor:pointer;">Reload</button>
+  </div>
+
+  <script>
+    'use strict';
+    function log(m) { var c = document.getElementById('debug-console'); if(!c) return; var d = document.createElement('div'); d.textContent = '> ' + m; c.appendChild(d); c.scrollTop = c.scrollHeight; }
+
+    const ICE_CONFIG = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+    let es = null, pc = null, currentRoom = '';
+
+    function makeCode() {
+      const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+      let code = '';
+      for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
+      return code;
+    }
+    currentRoom = makeCode();
+
+    function sendSignal(msg) {
+      msg.room = currentRoom; msg.role = 'pc';
+      fetch('/api/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(msg) });
+    }
+
+    window.addEventListener('DOMContentLoaded', async () => {
+      let ip = location.hostname;
+      try { const res = await fetch('/api/ip'); const data = await res.json(); if (data.ip) ip = data.ip; } catch (e) {}
+      const phoneURL = `${location.protocol}//${ip}:${location.port}/phone.html?room=${currentRoom}`;
+      document.getElementById('url-display').textContent = phoneURL;
+      new QRCode(document.getElementById('qr-wrap'), { text: phoneURL, width: 180, height: 180, colorDark: '#ffffff', colorLight: '#141414' });
+      doConnect(currentRoom);
+    });
+
+    function doConnect(code) {
+      if (es) es.close();
+      es = new EventSource(`/api/events?room=${code}&role=pc`);
+      es.onopen = () => { log("Connected"); sendSignal({ type: 'join' }); document.getElementById('status-text').textContent = 'Waiting for phone...'; };
+      es.onmessage = async (e) => {
+        if (e.data === ':ok') return;
+        let msg = JSON.parse(e.data);
+        if (msg.type === 'offer') { await handleOffer(msg.sdp); }
+        else if (msg.type === 'ice') { if (pc && pc.remoteDescription) await pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch(()=>{}); }
+        else if (msg.type === 'peer_left') location.reload();
+      };
+    }
+
+    async function handleOffer(sdp) {
+      log("Phone offer received.");
+      pc = new RTCPeerConnection(ICE_CONFIG);
+      pc.ontrack = (e) => {
+        log("Video track arriving!");
+        const video = document.getElementById('remote-video');
+        video.srcObject = e.streams[0];
+        document.getElementById('screen-connect').style.display = 'none';
+        document.getElementById('screen-video').style.display = 'flex';
+        
+        video.onresize = () => {
+          var res = video.videoWidth + "x" + video.videoHeight;
+          log("Resolution changed: " + res);
+          document.getElementById('res-label').textContent = "⚡ " + res + " H.264 Active";
+        };
+        
+        video.play().catch(function(err){ log("Play error: " + err.message); });
+      };
+      
+      pc.onicecandidate = (e) => { if (e.candidate) sendSignal({ type: 'ice', candidate: e.candidate }); };
+      pc.onconnectionstatechange = () => { log("Tunnel State: " + pc.connectionState); };
+
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      sendSignal({ type: 'answer', sdp: pc.localDescription });
+    }
+  </script>
+</body>
+</html>

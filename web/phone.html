@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PhoneCam — H.264 Ultra</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root { --green: #4ade80; --bg: #0a0a0a; --surface: #141414; --text: #ffffff; }
+    body { background: var(--bg); color: var(--text); font-family: sans-serif; min-height: 100dvh; display: flex; flex-direction: column; align-items: center; padding: 16px; gap: 12px; }
+    #preview-wrap { width: 100%; max-width: 360px; border-radius: 16px; overflow: hidden; background: var(--surface); aspect-ratio: 16/9; }
+    #preview { width: 100%; height: 100%; object-fit: cover; }
+    #debug-console { width: 100%; max-width: 360px; background: #000; border: 1px solid #333; border-radius: 8px; padding: 8px; font-family: monospace; font-size: 0.6rem; color: #0f0; height: 100px; overflow-y: auto; }
+  </style>
+</head>
+<body>
+  <div id="start-overlay" style="position: fixed; inset: 0; background: var(--bg); display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 999;">
+    <button onclick="initApp()" style="padding: 20px 40px; font-size: 1.3rem; border-radius: 16px; background: var(--green); border: none; color: #000; font-weight: bold; cursor: pointer;">🚀 START H.264 STREAM</button>
+  </div>
+
+  <header><h1>📱 PhoneCam v2.1</h1></header>
+  <div id="preview-wrap"><video id="preview" autoplay playsinline muted></video></div>
+  <div id="debug-console"></div>
+
+  <script>
+    'use strict';
+    function log(m) { var c = document.getElementById('debug-console'); var d = document.createElement('div'); d.textContent = '> ' + m; c.appendChild(d); c.scrollTop = c.scrollHeight; }
+    
+    var es = null, pc = null, localStream = null, currentRoom = '';
+    var ICE_CONFIG = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+
+    function forceH264(sdp) {
+      var lines = sdp.split('\r\n');
+      var mVideoIndex = -1;
+      for (var i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf('m=video') === 0) { mVideoIndex = i; break; }
+      }
+      if (mVideoIndex === -1) return sdp;
+      var payloadTypes = lines[mVideoIndex].split(' ').slice(3);
+      var h264Types = [];
+      for (var i = 0; i < lines.length; i++) {
+        if (lines[i].indexOf('a=rtpmap:') === 0 && lines[i].indexOf('H264/90000') !== -1) {
+          var type = lines[i].split(':')[1].split(' ')[0];
+          h264Types.push(type);
+        }
+      }
+      if (h264Types.length === 0) return sdp;
+      var otherTypes = payloadTypes.filter(function(t) { return h264Types.indexOf(t) === -1; });
+      var newPayloads = h264Types.concat(otherTypes).join(' ');
+      lines[mVideoIndex] = lines[mVideoIndex].split(' ').slice(0, 3).join(' ') + ' ' + newPayloads;
+      return lines.join('\r\n');
+    }
+
+    function sendSignal(msg) {
+      msg.room = currentRoom; msg.role = 'phone';
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/send', true);
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.send(JSON.stringify(msg));
+    }
+
+    function startCamera() {
+      return navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: 640, height: 480, frameRate: 30 }, audio: false })
+        .then(function(s) { localStream = s; document.getElementById('preview').srcObject = s; });
+    }
+
+    function connectSignaling(room) {
+      es = new EventSource('/api/events?room=' + room + '&role=phone');
+      es.onopen = function() { sendSignal({ type: 'join' }); };
+      es.onmessage = function(e) {
+        if (e.data === ':ok') return;
+        var msg = JSON.parse(e.data);
+        if (msg.type === 'ready') { initPeerConnection(); makeOffer(); }
+        else if (msg.type === 'answer') { pc.setRemoteDescription(new RTCSessionDescription(msg.sdp)); }
+        else if (msg.type === 'ice') { if (pc && pc.remoteDescription) pc.addIceCandidate(new RTCIceCandidate(msg.candidate)); }
+      };
+    }
+
+    function initPeerConnection() {
+      log("Initing H.264 Link...");
+      pc = new RTCPeerConnection(ICE_CONFIG);
+      localStream.getTracks().forEach(function(t) { pc.addTrack(t, localStream); });
+      pc.onicecandidate = function(e) { if (e.candidate) sendSignal({ type: 'ice', candidate: e.candidate }); };
+      pc.onconnectionstatechange = function() { log("Link: " + pc.connectionState); };
+    }
+
+    function makeOffer() {
+      pc.createOffer().then(function(offer) {
+        offer.sdp = forceH264(offer.sdp);
+        return pc.setLocalDescription(offer);
+      }).then(function() {
+        sendSignal({ type: 'offer', sdp: pc.localDescription });
+      });
+    }
+
+    window.initApp = function() {
+      document.getElementById('start-overlay').style.display = 'none';
+      var match = window.location.search.match(/[?&]room=([^&]+)/);
+      currentRoom = match ? match[1] : '';
+      if (!currentRoom) return;
+      startCamera().then(function() { connectSignaling(currentRoom); });
+    };
+  </script>
+</body>
+</html>
